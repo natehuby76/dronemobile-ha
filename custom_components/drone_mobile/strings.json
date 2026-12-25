@@ -35,19 +35,28 @@
         "data": {
           "vehicle_id": "Vehicle"
         }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to DroneMobile again",
+        "description": "DroneMobile asked for a new sign-in.",
+        "data": {
+          "password": "Password"
+        }
       }
     },
     "error": {
       "cannot_connect": "Unable to connect to DroneMobile. Please check your internet connection.",
       "invalid_auth": "Invalid email or password. Please try again.",
-      "invalid_mfa_code": "Invalid or expired verification code. Please try again.",
+      "invalid_mfa_code": "That code didn't match. Use the newest text and try again.",
       "mfa_code_required": "Please enter your verification code.",
       "mfa_failed": "Two-factor authentication failed. Please restart the setup and try again.",
-      "unknown": "An unexpected error occurred. Check the logs for details."
+      "unknown": "An unexpected error occurred. Check the logs for details.",
+      "mfa_new_code": "That sign-in timed out, so a new code was sent. Enter the new one."
     },
     "abort": {
       "already_configured": "This vehicle is already configured in Home Assistant.",
-      "no_available_vehicles": "No vehicles available. All vehicles are already configured."
+      "no_available_vehicles": "No vehicles available. All vehicles are already configured.",
+      "reauth_successful": "Signed in again."
     }
   },
   "options": {

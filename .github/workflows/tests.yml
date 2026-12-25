@@ -1,0 +1,30 @@
+name: Tests
+
+# Every push is tested. A push to main with a new version number is also released.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install -q -r requirements_test.txt
+      - run: python -m pytest -q
+      - name: Release a new version
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python -c 'import json; print(json.load(open("custom_components/drone_mobile/manifest.json"))["version"])')
+          gh release view "$version" > /dev/null 2>&1 && exit 0
+          (cd custom_components/drone_mobile && zip -qr "$RUNNER_TEMP/drone_mobile.zip" . -x '*__pycache__*')
+          gh release create "$version" "$RUNNER_TEMP/drone_mobile.zip" --target "$GITHUB_SHA" --title "$version" --generate-notes

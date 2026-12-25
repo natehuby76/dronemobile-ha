@@ -1,3 +1,11 @@
+<!-- ours -->
+> **This is a modified copy** of [bjhiltbrand/drone_mobile_home_assistant](https://github.com/bjhiltbrand/drone_mobile_home_assistant) (MIT License).
+> It follows the original's releases by itself and adds:
+> - texted two-factor codes work: the code answers the login that sent it
+> - signing in again when DroneMobile asks for it
+> - the options page opens on current Home Assistant versions
+<!-- /ours -->
+
 # DroneMobile Home Assistant Integration
 
 [![hacs_badge][hacsbadge]][hacs]

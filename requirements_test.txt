@@ -1,0 +1,4 @@
+pytest-homeassistant-custom-component==0.13.375
+drone_mobile==0.4.1
+# the version Home Assistant 2026.10.4 uses, which is what the test kit is built for
+habluetooth==7.1.2

@@ -1,0 +1,67 @@
+name: Follow the original add-on
+
+# Once a day: if the original has a new release, bring it in, run the tests and publish our own
+# release, which then shows up as an update in Home Assistant. If it does not fit or a test
+# fails, nothing is released and an issue is opened instead.
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency: follow-upstream
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  follow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Look for a new release
+        id: look
+        run: |
+          tag=$(gh api repos/bjhiltbrand/drone_mobile_home_assistant/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v?[0-9]+(\.[0-9]+)+$ ]] || { echo "Unexpected tag"; exit 1; }
+          [ "$tag" = "$(cat UPSTREAM)" ] || echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Bring it in and test it
+        if: steps.look.outputs.tag
+        env:
+          TAG: ${{ steps.look.outputs.tag }}
+        run: |
+          bash scripts/take_release.sh "$TAG"
+          pip install -q -r requirements_test.txt
+          python -m pytest -q
+          git commit -qm "Take in $TAG from the original"
+      - name: Release it
+        if: steps.look.outputs.tag
+        env:
+          TAG: ${{ steps.look.outputs.tag }}
+        run: |
+          git push origin HEAD:main
+          (cd custom_components/drone_mobile && zip -qr "$RUNNER_TEMP/drone_mobile.zip" . -x '*__pycache__*')
+          gh release create "${TAG#v}.1" "$RUNNER_TEMP/drone_mobile.zip" --target "$(git rev-parse HEAD)" --title "${TAG#v}.1" --notes "Release $TAG of the original, plus our fixes."
+      - name: Say so if it did not work
+        if: failure() && steps.look.outputs.tag
+        env:
+          TAG: ${{ steps.look.outputs.tag }}
+        run: |
+          title="Could not take in $TAG by itself"
+          [ -n "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ] || gh issue create --title "$title" --body "See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. Nothing was released, so the installed version is unchanged."
+      - name: Keep the daily check switched on
+        # GitHub stops scheduled checks after 60 quiet days, so leave a mark once a month
+        if: success() && !steps.look.outputs.tag
+        run: |
+          month=$(date +%Y-%m)
+          [ "$(cat .github/last-check 2>/dev/null)" = "$month" ] && exit 0
+          echo "$month" > .github/last-check
+          git add .github/last-check && git commit -qm "Still following the original, $month" && git push origin HEAD:main

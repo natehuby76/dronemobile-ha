@@ -21,6 +21,7 @@ from .const import (
     DOMAIN,
     token_storage_dir,
 )
+from .mfa import ChallengeEnded, WrongCode, make_client
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,12 +61,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.vehicle_id = None
         self.vehicles_options = None
         self._mfa_challenge_name: str | None = None
+        self._client = None  # the login that is waiting for a code
 
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
         """Get the options flow for this handler."""
-        return OptionsFlow(config_entry)
+        return OptionsFlow()
 
     async def async_step_import(self, user_input=None):
         """Occurs when a previously setup entry fails and is re-initiated."""
@@ -76,10 +78,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
         if user_input is not None:
             try:
-                # First attempt: no MFA callback. If Cognito requires a second factor,
-                # MFARequiredError is raised after the initial InitiateAuth call has
-                # already dispatched the SMS / TOTP prompt to the user's device.
-                await validate_input(self.hass, user_input)
+                # If a second factor is needed this raises MFARequiredError, and
+                # self._client keeps the challenge so async_step_mfa can answer it.
+                await self._sign_in(user_input[CONF_USERNAME], user_input[CONF_PASSWORD])
 
                 # Credentials valid and no MFA required — proceed to vehicle selection.
                 self.username = user_input[CONF_USERNAME]
@@ -91,7 +92,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             except MFARequiredError as err:
                 # Cognito returned a challenge (SMS_MFA or SOFTWARE_TOKEN_MFA).
-                # Store credentials so async_step_mfa can retry with the OTP code.
+                # Store the settings for the steps that follow.
                 # For SMS_MFA the code has already been dispatched to the user's phone.
                 # For SOFTWARE_TOKEN_MFA the user opens their authenticator app.
                 self.username = user_input[CONF_USERNAME]
@@ -121,17 +122,29 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_mfa(self, user_input=None):
-        """Collect the one-time MFA code from the user.
+    async def _sign_in(self, username: str, password: str) -> None:
+        """Start one login. On MFARequiredError it stays open in self._client."""
+        await self._close_client()
+        self._client = await self.hass.async_add_executor_job(
+            make_client, username, password, token_storage_dir(self.hass)
+        )
+        try:
+            await check_vehicles(self.hass, self._client)
+        except MFARequiredError:
+            raise
+        except BaseException:
+            await self._close_client()
+            raise
+        await self._close_client()
 
-        This step is reached when Cognito signals that a second factor is
-        required.  We show a simple form with a single text field for the OTP.
-        On submission we re-run authentication — this makes a fresh
-        InitiateAuth call which causes Cognito to re-send the SMS (or the user
-        reads the current TOTP from their authenticator app) — then pass the
-        submitted code via mfa_callback to complete the RespondToAuthChallenge
-        round-trip.
-        """
+    async def _close_client(self) -> None:
+        """Let go of the open login, if there is one."""
+        client, self._client = self._client, None
+        if client is not None:
+            await self.hass.async_add_executor_job(client.close)
+
+    async def async_step_mfa(self, user_input=None):
+        """Collect the one-time code and use it to finish the login that asked for it."""
         errors = {}
 
         if user_input is not None:
@@ -140,25 +153,33 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["mfa_code"] = "mfa_code_required"
             else:
                 try:
-                    await validate_input(
-                        self.hass,
-                        {
-                            CONF_USERNAME: self.username,
-                            CONF_PASSWORD: self.password,
-                        },
-                        mfa_callback=lambda _challenge: submitted_code,
-                    )
-                    # MFA passed — proceed to vehicle selection.
-                    return await self.async_step_select_vehicle({})
+                    if self._client is None:
+                        raise ChallengeEnded("The earlier login was closed")
+                    if self._client.auth.pending is not None:
+                        await self.hass.async_add_executor_job(
+                            self._client.auth.submit_code, submitted_code
+                        )
+                    await check_vehicles(self.hass, self._client)
+                    await self._close_client()
+                    return await self._signed_in()
 
-                except MFARequiredError:
-                    # Shouldn't happen since we supplied a callback, but guard anyway.
-                    errors["base"] = "mfa_failed"
-                except InvalidAuth:
-                    # Cognito returned CodeMismatchException or similar.
+                except WrongCode:
+                    # The same text still counts, so nothing new is sent.
                     errors["mfa_code"] = "invalid_mfa_code"
-                except CannotConnect:
+                except ChallengeEnded as err:
+                    _LOGGER.debug("Challenge ended, starting a new login: %s", err)
+                    errors["base"] = "mfa_new_code"
+                    try:
+                        await self._sign_in(self.username, self.password)
+                        return await self._signed_in()
+                    except MFARequiredError as again:
+                        self._mfa_challenge_name = again.challenge_name
+                    except (CannotConnect, InvalidAuth):
+                        errors["base"] = "mfa_failed"
+                except (CannotConnect, DroneMobileException):
                     errors["base"] = "cannot_connect"
+                except InvalidAuth:
+                    errors["base"] = "mfa_failed"
                 except Exception:  # pylint: disable=broad-except
                     _LOGGER.exception("Unexpected exception during MFA validation")
                     errors["base"] = "unknown"
@@ -176,6 +197,40 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="mfa",
             data_schema=MFA_SCHEMA,
             description_placeholders={"challenge_description": challenge_description},
+            errors=errors,
+        )
+
+    async def _signed_in(self):
+        """Carry on once DroneMobile has accepted the login."""
+        if self.source == config_entries.SOURCE_REAUTH:
+            return self.async_update_reload_and_abort(
+                self._get_reauth_entry(), data_updates={CONF_PASSWORD: self.password}
+            )
+        return await self.async_step_select_vehicle({})
+
+    async def async_step_reauth(self, entry_data):
+        """DroneMobile wants a new sign-in for a car that is already set up."""
+        self.username = entry_data[CONF_USERNAME]
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None):
+        """Ask for the password again."""
+        errors = {}
+        if user_input is not None:
+            self.password = user_input[CONF_PASSWORD]
+            try:
+                await self._sign_in(self.username, self.password)
+                return await self._signed_in()
+            except MFARequiredError as err:
+                self._mfa_challenge_name = err.challenge_name
+                return await self.async_step_mfa()
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
             errors=errors,
         )
 
@@ -260,10 +315,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class OptionsFlow(config_entries.OptionsFlow):
     """Handle options flow."""
 
-    def __init__(self, config_entry: config_entries.ConfigEntry):
-        """Initialize options flow."""
-        self.config_entry = config_entry
-
     async def async_step_init(self, user_input=None):
         """Handle options flow."""
         if user_input is not None:
@@ -309,38 +360,17 @@ class InvalidAuth(exceptions.HomeAssistantError):
 # ---------------------------------------------------------------------------
 
 
-async def validate_input(
-    hass: core.HomeAssistant,
-    data: dict,
-    mfa_callback=None,
-) -> bool:
-    """Validate the user input allows us to connect.
-
-    Args:
-        hass: Home Assistant instance
-        data: dict with CONF_USERNAME and CONF_PASSWORD
-        mfa_callback: Optional callable ``(challenge_name: str) -> str`` for MFA.
-            When None, MFARequiredError is propagated to the caller so the config
-            flow can redirect to async_step_mfa.
+async def check_vehicles(hass: core.HomeAssistant, client: DroneMobileClient) -> None:
+    """Sign in with this client and make sure the account has a vehicle.
 
     Raises:
         CannotConnect: If the API is unreachable or returns no vehicles.
-        InvalidAuth: If credentials are rejected or MFA code is wrong.
-        MFARequiredError: If MFA is required and no mfa_callback was provided.
+        InvalidAuth: If the credentials are rejected.
+        MFARequiredError: If a code is needed first. The client keeps the challenge.
     """
-    client = DroneMobileClient(
-        data[CONF_USERNAME],
-        data[CONF_PASSWORD],
-        token_dir=token_storage_dir(hass),
-        mfa_callback=mfa_callback,
-    )
-
     try:
         vehicles = await hass.async_add_executor_job(client.get_vehicles)
-        if not vehicles:
-            raise CannotConnect
     except MFARequiredError:
-        # Re-raise as-is so the config flow can handle it with a dedicated step.
         raise
     except AuthenticationError as ex:
         _LOGGER.error("Authentication failed: %s", ex)
@@ -348,16 +378,14 @@ async def validate_input(
     except DroneMobileException as ex:
         _LOGGER.error("Connection failed: %s", ex)
         raise CannotConnect from ex
-    finally:
-        await hass.async_add_executor_job(client.close)
-
-    return True
+    if not vehicles:
+        raise CannotConnect
 
 
 async def get_vehicles(hass: core.HomeAssistant, username: str, password: str):
     """Get list of vehicles from DroneMobile.
 
-    Token is already valid at this point (validate_input succeeded), so no
+    Token is already valid at this point (the login succeeded), so no
     MFA callback is needed here.
     """
     client = DroneMobileClient(username, password, token_dir=token_storage_dir(hass))
@@ -368,7 +396,7 @@ async def get_vehicles(hass: core.HomeAssistant, username: str, password: str):
             raise CannotConnect
         return vehicles
     except MFARequiredError:
-        # A valid token is cached from the earlier validate_input call, so this
+        # A valid token is cached from the earlier login, so this
         # path should not be reached.  If it somehow is, treat it as auth failure.
         raise InvalidAuth
     except AuthenticationError as ex:
